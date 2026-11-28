@@ -1,0 +1,19 @@
+# 数据集及生成结果
+data/
+features/
+#模型权重
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+#Python缓存
+__pyache__/
+*.pyc
+
+#IDE配置
+.idea/
+.vscode
+
+#临时文件
+.log

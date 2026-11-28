@@ -1,0 +1,195 @@
+import os
+import numpy as np
+from pathlib import Path
+from tqdm import tqdm
+
+from nuscenes.nuscenes import NuScenes
+from nuscenes.utils.splits import create_splits_scenes
+from nuscenes.utils.data_classes import LidarPointCloud
+
+
+# ==============================
+# 1. 路径配置
+# ==============================
+
+DATAROOT = r"E:\BEV_SFCNet\data\nuscenes"
+OUTROOT = r"E:\BEV_SFCNet\features"
+
+VERSION = "v1.0-mini"
+
+# BEV范围
+X_MIN, X_MAX = -50.0, 50.0
+Y_MIN, Y_MAX = -50.0, 50.0
+Z_MIN, Z_MAX = -5.0, 3.0
+
+RESOLUTION = 0.5
+
+H = int((X_MAX - X_MIN) / RESOLUTION)
+W = int((Y_MAX - Y_MIN) / RESOLUTION)
+
+
+# ==============================
+# 2. 点云转换为BEV
+# ==============================
+
+def pointcloud_to_bev(points):
+
+    x = points[0]
+    y = points[1]
+    z = points[2]
+    intensity = points[3]
+
+    valid = (
+        (x >= X_MIN) & (x < X_MAX) &
+        (y >= Y_MIN) & (y < Y_MAX) &
+        (z >= Z_MIN) & (z < Z_MAX) &
+        np.isfinite(x) &
+        np.isfinite(y) &
+        np.isfinite(z) &
+        np.isfinite(intensity)
+    )
+
+    x = x[valid]
+    y = y[valid]
+    z = z[valid]
+    intensity = intensity[valid]
+
+    ix = ((x - X_MIN) / RESOLUTION).astype(np.int32)
+    iy = ((y - Y_MIN) / RESOLUTION).astype(np.int32)
+
+    count = np.zeros((H, W), dtype=np.float32)
+    sum_z = np.zeros((H, W), dtype=np.float32)
+    sum_i = np.zeros((H, W), dtype=np.float32)
+
+    max_z = np.full((H, W), -np.inf, dtype=np.float32)
+
+    np.add.at(count, (ix, iy), 1)
+    np.add.at(sum_z, (ix, iy), z)
+    np.add.at(sum_i, (ix, iy), intensity)
+
+    np.maximum.at(max_z, (ix, iy), z)
+
+    occupied = count > 0
+
+    mean_z = np.zeros_like(count)
+    mean_i = np.zeros_like(count)
+
+    mean_z[occupied] = (
+        sum_z[occupied] / count[occupied]
+    )
+
+    mean_i[occupied] = (
+        sum_i[occupied] / count[occupied]
+    )
+
+    max_z[~occupied] = 0
+
+    # 通道1：点云密度
+    density = np.log1p(count) / np.log1p(32)
+    density = np.clip(density, 0, 1)
+
+    # 通道2：最大高度
+    max_height = (
+        (max_z - Z_MIN) / (Z_MAX - Z_MIN)
+    )
+    max_height = np.clip(max_height, 0, 1)
+    max_height[~occupied] = 0
+
+    # 通道3：平均高度
+    mean_height = (
+        (mean_z - Z_MIN) / (Z_MAX - Z_MIN)
+    )
+    mean_height = np.clip(mean_height, 0, 1)
+    mean_height[~occupied] = 0
+
+    # 通道4：平均反射强度
+    mean_intensity = np.clip(mean_i, 0, 1)
+
+    bev = np.stack([
+        density,
+        max_height,
+        mean_height,
+        mean_intensity
+    ], axis=0)
+
+    return bev.astype(np.float32)
+
+
+# ==============================
+# 3. 读取nuScenes-mini
+# ==============================
+
+def main():
+
+    assert os.path.exists(
+        os.path.join(DATAROOT, "v1.0-mini")
+    ), "没有找到 v1.0-mini，请检查数据路径"
+
+    nusc = NuScenes(
+        version=VERSION,
+        dataroot=DATAROOT,
+        verbose=True
+    )
+
+    split_scenes = create_splits_scenes()
+
+    train_scenes = set(split_scenes["mini_train"])
+    val_scenes = set(split_scenes["mini_val"])
+
+    scene_lookup = {
+        scene["token"]: scene["name"]
+        for scene in nusc.scene
+    }
+
+    for split in ["mini_train", "mini_val"]:
+
+        output_dir = Path(OUTROOT) / split
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    for sample in tqdm(nusc.sample):
+
+        scene_name = scene_lookup[sample["scene_token"]]
+
+        if scene_name in train_scenes:
+            split = "mini_train"
+
+        elif scene_name in val_scenes:
+            split = "mini_val"
+
+        else:
+            continue
+
+        lidar_token = sample["data"]["LIDAR_TOP"]
+
+        lidar_path = nusc.get_sample_data_path(
+            lidar_token
+        )
+
+        pc = LidarPointCloud.from_file(lidar_path)
+
+        bev = pointcloud_to_bev(pc.points)
+
+        save_path = (
+            Path(OUTROOT) /
+            split /
+            f"{sample['token']}.npz"
+        )
+
+        np.savez_compressed(
+            save_path,
+            feat=bev,
+            scene=scene_name,
+            sample_token=sample["token"]
+        )
+
+    print("\nBEV特征提取完成！")
+    print("Train:", len(list(
+        (Path(OUTROOT) / "mini_train").glob("*.npz")
+    )))
+    print("Val:", len(list(
+        (Path(OUTROOT) / "mini_val").glob("*.npz")
+    )))
+
+
+if __name__ == "__main__":
+    main()

@@ -49,10 +49,17 @@ class BEVDataset(Dataset):
 
         data = np.load(self.files[idx])
         target = data["feat"].astype(np.float32)
-
+        '''
+        # 这样训练集中的每个样本每次读取都会生成同一张缺失掩码。
+        # 训练时网络看到的缺失模式过于固定，不利于学习泛化能力。
         rng = np.random.default_rng(
             seed=idx + (0 if self.training else 100000)
         )
+        '''
+        if self.training:
+            rng = np.random.default_rng()
+        else:
+            rng = np.random.default_rng(seed=idx + 100000)
 
         _, H, W = target.shape
 

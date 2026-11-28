@@ -1,22 +1,22 @@
-import numpy as np
+
+import random
+import argparse
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 from torch.utils.data import Dataset, DataLoader
 
 
-# ==============================
-# 1. 配置
-# ==============================
-
-ROOT = Path(r"E:\BEV_SFCNet")
+ROOT = Path(r"D:\BEV_SFCNet")
 
 TRAIN_DIR = ROOT / "features" / "mini_train"
 VAL_DIR = ROOT / "features" / "mini_val"
-
 SAVE_DIR = ROOT / "checkpoints"
+
 SAVE_DIR.mkdir(exist_ok=True)
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -24,23 +24,49 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 BATCH_SIZE = 4
 EPOCHS = 30
 LR = 1e-3
+SEED = 42
 
 
-# ==============================
+# =================================
+# 1. 固定随机种子
+# =================================
+
+def seed_everything(seed=42):
+
+    random.seed(seed)
+    np.random.seed(seed)
+
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+# =================================
 # 2. 数据集
-# ==============================
+# =================================
 
 class BEVDataset(Dataset):
 
     def __init__(self, folder, training=True):
 
-        self.files = sorted(folder.glob("*.npz"))
+        self.files = sorted(
+            Path(folder).glob("*.npz")
+        )
+
         self.training = training
+        self.epoch = 0
 
         if len(self.files) == 0:
             raise RuntimeError(
-                f"No feature files found: {folder}"
+                f"No BEV files found: {folder}"
             )
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
 
     def __len__(self):
         return len(self.files)
@@ -49,24 +75,20 @@ class BEVDataset(Dataset):
 
         data = np.load(self.files[idx])
         target = data["feat"].astype(np.float32)
-        '''
-        # 这样训练集中的每个样本每次读取都会生成同一张缺失掩码。
-        # 训练时网络看到的缺失模式过于固定，不利于学习泛化能力。
-        rng = np.random.default_rng(
-            seed=idx + (0 if self.training else 100000)
-        )
-        '''
-        if self.training:
-            rng = np.random.default_rng()
-        else:
-            rng = np.random.default_rng(seed=idx + 100000)
 
         _, H, W = target.shape
 
-        # 生成保留掩码
+        # 训练掩码随 epoch 变化
+        if self.training:
+            seed = SEED + self.epoch * len(self.files) + idx
+        else:
+            seed = 100000 + idx
+
+        rng = np.random.default_rng(seed)
+
         keep = np.ones((H, W), dtype=np.float32)
 
-        # 随机矩形区域缺失
+        # 随机矩形缺失
         num_blocks = int(rng.integers(1, 5))
 
         for _ in range(num_blocks):
@@ -77,61 +99,68 @@ class BEVDataset(Dataset):
             y0 = int(rng.integers(0, H - bh + 1))
             x0 = int(rng.integers(0, W - bw + 1))
 
-            keep[y0:y0 + bh, x0:x0 + bw] = 0
+            keep[
+                y0:y0 + bh,
+                x0:x0 + bw
+            ] = 0
 
         # 随机网格缺失
         random_mask = rng.random((H, W)) < 0.03
         keep[random_mask] = 0
 
+        # 原始占用区域
         occupancy = (
             target[0] > 0
         ).astype(np.float32)
 
-        # 只监督原来有点云的受损网格
+        # 保证至少存在一些有效缺失区域
         loss_mask = occupancy * (1.0 - keep)
 
-        # 避免某个样本没有受损有效网格
         if loss_mask.sum() == 0:
 
-            occupied_indices = np.argwhere(
-                occupancy > 0
-            )
+            occupied = np.argwhere(occupancy > 0)
 
-            if len(occupied_indices) > 0:
+            if len(occupied) > 0:
+
+                count = max(1, len(occupied) // 10)
 
                 selected = rng.choice(
-                    len(occupied_indices),
-                    size=max(1, len(occupied_indices) // 10),
+                    len(occupied),
+                    size=count,
                     replace=False
                 )
 
                 for k in selected:
-                    y, x = occupied_indices[k]
+                    y, x = occupied[k]
                     keep[y, x] = 0
 
                 loss_mask = occupancy * (1.0 - keep)
 
-        damaged = target * keep[None, :, :]
+        damaged = target * keep[None]
 
         observed_occupancy = occupancy * keep
 
-        # 4个特征通道 + 观测占用图 + 保留掩码
-        input_data = np.concatenate([
-            damaged,
-            observed_occupancy[None],
-            keep[None]
-        ], axis=0)
+        # 输入通道：
+        # 4个BEV特征 + 1个观测占用图 + 1个保留掩码
+        inputs = np.concatenate(
+            [
+                damaged,
+                observed_occupancy[None],
+                keep[None]
+            ],
+            axis=0
+        )
 
         return (
-            torch.from_numpy(input_data),
+            torch.from_numpy(inputs),
             torch.from_numpy(target),
             torch.from_numpy(loss_mask[None])
         )
 
 
-# ==============================
-# 3. 基础补全网络
-# ==============================
+# =================================
+# 3. 普通残差模块
+# =================================
 
 class ResidualBlock(nn.Module):
 
@@ -140,15 +169,18 @@ class ResidualBlock(nn.Module):
         super().__init__()
 
         self.net = nn.Sequential(
+
             nn.Conv2d(
                 channels, channels, 3, padding=1
             ),
+
             nn.BatchNorm2d(channels),
             nn.ReLU(inplace=True),
 
             nn.Conv2d(
                 channels, channels, 3, padding=1
             ),
+
             nn.BatchNorm2d(channels)
         )
 
@@ -157,23 +189,125 @@ class ResidualBlock(nn.Module):
         return F.relu(x + self.net(x))
 
 
-class BEVCompletionNet(nn.Module):
+# =================================
+# 4. MSSE多尺度结构编码模块
+# =================================
 
-    def __init__(self):
+class MSSEBlock(nn.Module):
+
+    def __init__(self, channels=32):
 
         super().__init__()
 
-        self.encoder = nn.Sequential(
-            nn.Conv2d(6, 32, 3, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
+        branch_channels = 16
 
-            ResidualBlock(32),
-            ResidualBlock(32),
-            ResidualBlock(32)
+        self.branch3 = nn.Sequential(
+
+            nn.Conv2d(
+                channels,
+                branch_channels,
+                kernel_size=3,
+                padding=1
+            ),
+
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
         )
 
-        self.decoder = nn.Sequential(
+        self.branch5 = nn.Sequential(
+
+            nn.Conv2d(
+                channels,
+                branch_channels,
+                kernel_size=5,
+                padding=2
+            ),
+
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        self.branch_d = nn.Sequential(
+
+            nn.Conv2d(
+                channels,
+                branch_channels,
+                kernel_size=3,
+                padding=2,
+                dilation=2
+            ),
+
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        self.fusion = nn.Sequential(
+
+            nn.Conv2d(
+                branch_channels * 3,
+                channels,
+                kernel_size=1
+            ),
+
+            nn.BatchNorm2d(channels)
+        )
+
+    def forward(self, x):
+
+        f3 = self.branch3(x)
+        f5 = self.branch5(x)
+        fd = self.branch_d(x)
+
+        fused = torch.cat(
+            [f3, f5, fd],
+            dim=1
+        )
+
+        out = self.fusion(fused)
+
+        return F.relu(x + out)
+
+
+# =================================
+# 5. BEV补全网络
+# =================================
+
+class BEVCompletionNet(nn.Module):
+
+    def __init__(self, model_type="baseline"):
+
+        super().__init__()
+
+        self.stem = nn.Sequential(
+
+            nn.Conv2d(6, 32, 3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True)
+        )
+
+        if model_type == "baseline":
+
+            self.backbone = nn.Sequential(
+                ResidualBlock(32),
+                ResidualBlock(32),
+                ResidualBlock(32)
+            )
+
+        elif model_type == "msse":
+
+            self.backbone = nn.Sequential(
+                MSSEBlock(32),
+                ResidualBlock(32),
+                ResidualBlock(32)
+            )
+
+        else:
+            raise ValueError(
+                "model_type must be baseline or msse"
+            )
+
+        self.head = nn.Sequential(
+
             nn.Conv2d(32, 32, 3, padding=1),
             nn.ReLU(inplace=True),
 
@@ -182,12 +316,17 @@ class BEVCompletionNet(nn.Module):
 
     def forward(self, x):
 
-        return self.decoder(self.encoder(x))
+        x = self.stem(x)
+        x = self.backbone(x)
+        x = self.head(x)
+
+        # 特征已归一化到[0,1]
+        return torch.sigmoid(x)
 
 
-# ==============================
-# 4. 训练
-# ==============================
+# =================================
+# 6. 损失函数
+# =================================
 
 def masked_l1_loss(pred, target, mask):
 
@@ -198,35 +337,59 @@ def masked_l1_loss(pred, target, mask):
     return loss.sum() / (mask.sum() + 1e-6)
 
 
+# =================================
+# 7. 训练
+# =================================
+
 def main():
 
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--model",
+        choices=["baseline", "msse"],
+        default="baseline"
+    )
+
+    args = parser.parse_args()
+
+    seed_everything(SEED)
+
     print("Device:", DEVICE)
+    print("Model:", args.model)
 
     train_dataset = BEVDataset(
-        TRAIN_DIR, training=True
+        TRAIN_DIR,
+        training=True
     )
 
     val_dataset = BEVDataset(
-        VAL_DIR, training=False
+        VAL_DIR,
+        training=False
     )
+
+    generator = torch.Generator()
+    generator.manual_seed(SEED)
 
     train_loader = DataLoader(
         train_dataset,
         batch_size=BATCH_SIZE,
         shuffle=True,
         num_workers=0,
-        pin_memory=(DEVICE == "cuda")
+        pin_memory=(DEVICE == "cuda"),
+        generator=generator
     )
 
     val_loader = DataLoader(
         val_dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
-        num_workers=0,
-        pin_memory=(DEVICE == "cuda")
+        num_workers=0
     )
 
-    model = BEVCompletionNet().to(DEVICE)
+    model = BEVCompletionNet(
+        model_type=args.model
+    ).to(DEVICE)
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -234,9 +397,18 @@ def main():
         weight_decay=1e-4
     )
 
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=4
+    )
+
     best_val = float("inf")
 
     for epoch in range(EPOCHS):
+
+        train_dataset.set_epoch(epoch)
 
         model.train()
 
@@ -253,7 +425,9 @@ def main():
             pred = model(inputs)
 
             loss = masked_l1_loss(
-                pred, targets, masks
+                pred,
+                targets,
+                masks
             )
 
             loss.backward()
@@ -264,7 +438,6 @@ def main():
 
         train_loss /= max(len(train_loader), 1)
 
-        # 验证
         model.eval()
 
         val_loss = 0.0
@@ -280,29 +453,41 @@ def main():
                 pred = model(inputs)
 
                 loss = masked_l1_loss(
-                    pred, targets, masks
+                    pred,
+                    targets,
+                    masks
                 )
 
                 val_loss += loss.item()
 
         val_loss /= max(len(val_loader), 1)
 
+        scheduler.step(val_loss)
+
         print(
             f"Epoch [{epoch + 1}/{EPOCHS}] "
-            f"Train Loss: {train_loss:.6f} "
-            f"Val Loss: {val_loss:.6f}"
+            f"Train: {train_loss:.6f} "
+            f"Val: {val_loss:.6f} "
+            f"LR: {optimizer.param_groups[0]['lr']:.7f}"
         )
 
         if val_loss < best_val:
 
             best_val = val_loss
 
-            torch.save(
-                model.state_dict(),
-                SAVE_DIR / "best_completion.pth"
+            save_path = (
+                SAVE_DIR /
+                f"{args.model}_best.pth"
             )
 
-    print("\nTraining completed!")
+            torch.save(
+                model.state_dict(),
+                save_path
+            )
+
+            print("Saved:", save_path)
+
+    print("\nTraining completed.")
     print("Best validation loss:", best_val)
 
 

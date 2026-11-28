@@ -116,6 +116,9 @@ class BEVDataset(Dataset):
         # 保证至少存在一些有效缺失区域
         loss_mask = occupancy * (1.0 - keep)
 
+
+
+
         if loss_mask.sum() == 0:
 
             occupied = np.argwhere(occupancy > 0)
@@ -151,11 +154,20 @@ class BEVDataset(Dataset):
             axis=0
         )
 
+        # 增加空网格约束损失
+        corrupt_mask = 1.0 - keep
+
+        positive_mask = occupancy * corrupt_mask
+
+        negative_mask = (1.0 - occupancy) * corrupt_mask
+
         return (
             torch.from_numpy(inputs),
             torch.from_numpy(target),
-            torch.from_numpy(loss_mask[None])
+            torch.from_numpy(positive_mask[None]),
+            torch.from_numpy(negative_mask[None])
         )
+
 
 
 # =================================
@@ -414,7 +426,7 @@ def main():
 
         train_loss = 0.0
 
-        for inputs, targets, masks in train_loader:
+        for inputs, targets, positive_masks, negative_masks in train_loader:
 
             inputs = inputs.to(DEVICE)
             targets = targets.to(DEVICE)
@@ -422,13 +434,25 @@ def main():
 
             optimizer.zero_grad()
 
-            pred = model(inputs)
+            positive_masks = positive_masks.to(DEVICE)
+            negative_masks = negative_masks.to(DEVICE)
 
-            loss = masked_l1_loss(
-                pred,
-                targets,
-                masks
+            pred = model(inputs)
+            loss_pos = masked_l1_loss(
+                pred, targets, positive_masks
             )
+
+            loss_neg = masked_l1_loss(
+                pred, targets, negative_masks
+            )
+
+            loss = loss_pos + 0.1 * loss_neg
+
+            # loss = masked_l1_loss(
+            #     pred,
+            #     targets,
+            #     masks
+            # )
 
             loss.backward()
 

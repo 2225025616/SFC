@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 
-ROOT = Path(r"D:\BEV_SFCNet")
+ROOT = Path(r"E:\BEV_SFCNet")
 
 TRAIN_DIR = ROOT / "features" / "mini_train"
 VAL_DIR = ROOT / "features" / "mini_val"

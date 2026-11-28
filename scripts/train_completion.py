@@ -430,7 +430,7 @@ def main():
 
             inputs = inputs.to(DEVICE)
             targets = targets.to(DEVICE)
-            masks = masks.to(DEVICE)
+            # masks = masks.to(DEVICE)
 
             optimizer.zero_grad()
 
@@ -468,19 +468,20 @@ def main():
 
         with torch.no_grad():
 
-            for inputs, targets, masks in val_loader:
+            for inputs, targets, positive_masks, negative_masks in val_loader:
 
                 inputs = inputs.to(DEVICE)
                 targets = targets.to(DEVICE)
-                masks = masks.to(DEVICE)
+                positive_masks = positive_masks.to(DEVICE)
+                negative_masks = negative_masks.to(DEVICE)
 
                 pred = model(inputs)
 
                 loss = masked_l1_loss(
                     pred,
                     targets,
-                    masks
-                )
+                    positive_masks
+                )+0.1*masked_l1_loss(pred, targets, negative_masks)
 
                 val_loss += loss.item()
 

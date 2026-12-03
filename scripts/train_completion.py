@@ -305,6 +305,147 @@ class MSSEBlock(nn.Module):
         return F.relu(x + out)
 
 
+
+
+
+# ==========================================
+# 改进模块：缺失感知多尺度结构编码器
+# Mask-Aware Multi-Scale Structural Encoder
+# ==========================================
+
+class MAMSSEBlock(nn.Module):
+
+    def __init__(self, channels=32):
+        super().__init__()
+
+        branch_channels = 16
+
+        # 分支1：局部空间特征提取
+        # 理论感受野：3×3
+        self.branch_local = nn.Sequential(
+            nn.Conv2d(
+                channels, branch_channels,
+                kernel_size=3,
+                padding=1,
+                dilation=1
+            ),
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 分支2：中尺度空间特征提取
+        # 理论感受野：7×7
+        self.branch_middle = nn.Sequential(
+            nn.Conv2d(
+                channels, branch_channels,
+                kernel_size=3,
+                padding=3,
+                dilation=3
+            ),
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 分支3：大尺度空间特征提取
+        # 理论感受野：13×13
+        self.branch_large = nn.Sequential(
+            nn.Conv2d(
+                channels, branch_channels,
+                kernel_size=3,
+                padding=6,
+                dilation=6
+            ),
+            nn.BatchNorm2d(branch_channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 缺失感知空间注意力
+        # 输入：32通道特征 + 4通道空间状态
+        # 输出：三个尺度对应的空间权重
+        self.attention = nn.Sequential(
+            nn.Conv2d(channels + 4, 16, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 3, 1)
+        )
+
+        # 初始时三个尺度权重相同
+        nn.init.zeros_(self.attention[-1].weight)
+        nn.init.zeros_(self.attention[-1].bias)
+
+        # 将融合后的16通道恢复到32通道
+        self.fusion = nn.Sequential(
+            nn.Conv2d(
+                branch_channels,
+                channels,
+                kernel_size=1
+            ),
+            nn.BatchNorm2d(channels)
+        )
+
+    def forward(self, x, keep, observed):
+
+        # x: [B, 32, H, W]
+        # keep: [B, 1, H, W]
+        # observed: [B, 1, H, W]
+
+        # 1. 提取不同尺度的空间特征
+        f1 = self.branch_local(x)
+        f2 = self.branch_middle(x)
+        f3 = self.branch_large(x)
+
+        # 2. 计算人工缺失掩码
+        missing = 1.0 - keep
+
+        # 3. 计算局部区域的缺失程度
+        missing_small = F.avg_pool2d(
+            missing,
+            kernel_size=7,
+            stride=1,
+            padding=3,
+            count_include_pad=False
+        )
+
+        missing_large = F.avg_pool2d(
+            missing,
+            kernel_size=21,
+            stride=1,
+            padding=10,
+            count_include_pad=False
+        )
+
+        # 4. 拼接特征与空间观测状态
+        attention_input = torch.cat(
+            [
+                x,
+                keep,
+                observed,
+                missing_small,
+                missing_large
+            ],
+            dim=1
+        )
+
+        # 5. 计算三个尺度的空间权重
+        weights = self.attention(attention_input)
+
+        # 保证每个位置的三个权重之和为1
+        weights = torch.softmax(weights, dim=1)
+
+        # 6. 自适应多尺度特征融合
+        fused = (
+            weights[:, 0:1] * f1 +
+            weights[:, 1:2] * f2 +
+            weights[:, 2:3] * f3
+        )
+
+        # 7. 通道融合
+        out = self.fusion(fused)
+
+        # 8. 残差连接
+        return F.relu(x + out)
+
+
+
 # =================================
 # 5. BEV补全网络
 # =================================
@@ -372,6 +513,7 @@ def masked_l1_loss(pred, target, mask):
     loss = torch.abs(pred - target) * mask
 
     return loss.sum() / (mask.sum() + 1e-6)
+
 
 
 # =================================

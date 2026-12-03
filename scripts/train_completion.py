@@ -462,7 +462,7 @@ class BEVCompletionNet(nn.Module):
             nn.BatchNorm2d(32),
             nn.ReLU(inplace=True)
         )
-
+        # 模型1：基础CNN
         if model_type == "baseline":
 
             self.backbone = nn.Sequential(
@@ -470,7 +470,7 @@ class BEVCompletionNet(nn.Module):
                 ResidualBlock(32),
                 ResidualBlock(32)
             )
-
+        # 模型2：原始MSSE
         elif model_type == "msse":
 
             self.backbone = nn.Sequential(
@@ -479,11 +479,21 @@ class BEVCompletionNet(nn.Module):
                 ResidualBlock(32)
             )
 
+        # 模型3：改进后的MA-MSSE
+        elif model_type == "mamsse":
+
+            self.mamsse = MAMSSEBlock(32)
+
+            self.backbone = nn.Sequential(
+                ResidualBlock(32),
+                ResidualBlock(32)
+        )
+
         else:
             raise ValueError(
                 "model_type must be baseline or msse"
             )
-
+        # 四通道特征重建
         self.head = nn.Sequential(
 
             nn.Conv2d(32, 32, 3, padding=1),
@@ -493,13 +503,29 @@ class BEVCompletionNet(nn.Module):
         )
 
     def forward(self, x):
+        # 第5通道：观测占用图
+        observed = x[:, 4:5]
+        # 第6通道：空间保留掩码
+        keep = x[:, 5:6]
+        # 初始特征编码
+        features = self.stem(x)
+        # MA-MSSE需要额外的空间状态信息
+        if self.model_type == "mamsse":
+            features = self.mamsse(
+                features,
+                keep,
+                observed
+            )
 
-        x = self.stem(x)
-        x = self.backbone(x)
-        x = self.head(x)
+        # 后续空间特征提取
+        features = self.backbone(features)
 
-        # 特征已归一化到[0,1]
-        return torch.sigmoid(x)
+        # 重建四通道BEV特征
+        out = self.head(features)
+
+        # 输出限制在0~1之间。特征已归一化到[0,1]
+        return torch.sigmoid(out)
+
 
 
 # =================================

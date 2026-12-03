@@ -112,7 +112,10 @@ def pointcloud_to_bev(points):
     )
     mean_height = np.clip(mean_height, 0, 1)
     mean_height[~occupied] = 0
-
+    # 确认实际范围后再确定归一化方法
+    print("Intensity min:", intensity.min())
+    print("Intensity max:", intensity.max())
+    print("Intensity mean:", intensity.mean())
     # 通道4：平均反射强度
     mean_intensity = np.clip(mean_i, 0, 1)
     # 将四张二维特征图沿通道维度拼接

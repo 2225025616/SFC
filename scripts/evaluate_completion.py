@@ -112,7 +112,7 @@ def evaluate(model_type):
             )
             #缺失区（需要补全）
             eval_mask = positive_masks.expand_as(targets)
-            #完好去=负样本掩码
+            #完好=负样本掩码
             intact_mask = negative_masks.expand_as(targets)
 
             error = completed - targets

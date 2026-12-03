@@ -175,10 +175,11 @@ class BEVDataset(Dataset):
         )
 
         # 增加空网格约束损失
+        # 人工删除区域
         corrupt_mask = 1.0 - keep
-
+        # 正样本：原本有点云，但被人工删除
         positive_mask = occupancy * corrupt_mask
-
+        # 负样本：原本没有点云，但被掩码覆盖
         negative_mask = (1.0 - occupancy) * corrupt_mask
 
         return (
@@ -456,20 +457,24 @@ def main():
             targets = targets.to(DEVICE)
             # masks = masks.to(DEVICE)
 
+            # 清除上一轮梯度
             optimizer.zero_grad()
 
             positive_masks = positive_masks.to(DEVICE)
             negative_masks = negative_masks.to(DEVICE)
 
+            # 前向传播，获得预测结果
             pred = model(inputs)
+
+            # 正样本损失：恢复被删除的有效特征
             loss_pos = masked_l1_loss(
                 pred, targets, positive_masks
             )
-
+            # 负样本损失：抑制原始空网格的虚假响应
             loss_neg = masked_l1_loss(
                 pred, targets, negative_masks
             )
-
+            # 联合损失
             loss = loss_pos + 0.1 * loss_neg
 
             # loss = masked_l1_loss(
@@ -478,8 +483,9 @@ def main():
             #     masks
             # )
 
+            # 计算损失后执行反向传播
             loss.backward()
-
+            # 更新网络权重
             optimizer.step()
 
             train_loss += loss.item()

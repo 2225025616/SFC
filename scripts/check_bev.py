@@ -45,7 +45,7 @@ for split in ["mini_train", "mini_val"]:
 
         all_density.append(density.mean())
         all_occupancy.append(occupancy.mean())
-
+    # 以下最小值、最大值、均值仅来自首个样本。
     sample = np.load(files[0])["feat"]
 
     print("Feature shape:", sample.shape)

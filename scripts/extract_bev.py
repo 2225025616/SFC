@@ -71,18 +71,18 @@ def pointcloud_to_bev(points):
     sum_i = np.zeros((H, W), dtype=np.float32)
 
     max_z = np.full((H, W), -np.inf, dtype=np.float32)
-
+    # 按网格累加点数、高度和反射强度，并统计最大高度。
     np.add.at(count, (ix, iy), 1)
     np.add.at(sum_z, (ix, iy), z)
     np.add.at(sum_i, (ix, iy), intensity)
 
     np.maximum.at(max_z, (ix, iy), z)
-
+    # 占用仅表示有点云返回，不等同于真实物体占用。
     occupied = count > 0
 
     mean_z = np.zeros_like(count)
     mean_i = np.zeros_like(count)
-
+    # 仅在非空网格计算均值，避免除零。
     mean_z[occupied] = (
         sum_z[occupied] / count[occupied]
     )
@@ -113,6 +113,7 @@ def pointcloud_to_bev(points):
     mean_height = np.clip(mean_height, 0, 1)
     mean_height[~occupied] = 0
     # 确认实际范围后再确定归一化方法
+    # 注意：直接截断强度而非缩放，原始强度大于1时会饱和。
     print("Intensity min:", intensity.min())
     print("Intensity max:", intensity.max())
     print("Intensity mean:", intensity.mean())
@@ -144,7 +145,7 @@ def main():
         dataroot=DATAROOT,
         verbose=True
     )
-
+    # 按官方场景划分训练与验证，避免同场景帧混入两组。
     split_scenes = create_splits_scenes()
 
     train_scenes = set(split_scenes["mini_train"])
@@ -159,7 +160,7 @@ def main():
 
         output_dir = Path(OUTROOT) / split
         output_dir.mkdir(parents=True, exist_ok=True)
-
+    # 遍历关键帧，每个样本读取一次 LIDAR_TOP。
     for sample in tqdm(nusc.sample):
 
         scene_name = scene_lookup[sample["scene_token"]]
@@ -188,7 +189,7 @@ def main():
             split /
             f"{sample['token']}.npz"
         )
-
+        # 保存特征及样本标识，供训练和检查使用。
         np.savez_compressed(
             save_path,
             feat=bev,

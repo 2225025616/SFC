@@ -1,3 +1,8 @@
+# ==============================
+# 激光雷达 BEV 特征提取
+# 点云栅格化与多通道统计特征编码
+# ==============================
+
 import os
 import numpy as np
 from pathlib import Path
@@ -17,13 +22,15 @@ OUTROOT = r"E:\BEV_SFCNet\features"
 
 VERSION = "v1.0-mini"
 
+# 激光雷达点云的水平空间范围，单位为米
 # BEV范围
 X_MIN, X_MAX = -50.0, 50.0
 Y_MIN, Y_MAX = -50.0, 50.0
+# 保留指定高度范围内的点云
 Z_MIN, Z_MAX = -5.0, 3.0
-
+# 每个BEV网格对应0.5米×0.5米
 RESOLUTION = 0.5
-
+# 计算BEV特征图的尺寸
 H = int((X_MAX - X_MIN) / RESOLUTION)
 W = int((Y_MAX - Y_MIN) / RESOLUTION)
 
@@ -33,7 +40,7 @@ W = int((Y_MAX - Y_MIN) / RESOLUTION)
 # ==============================
 
 def pointcloud_to_bev(points):
-
+    # 提取点云的四个原始属性
     x = points[0]
     y = points[1]
     z = points[2]
@@ -54,6 +61,8 @@ def pointcloud_to_bev(points):
     z = z[valid]
     intensity = intensity[valid]
 
+    # 将实际物理坐标转换为BEV网格索引
+    # 确定每个三维激光雷达点在 BEV 特征图中的位置
     ix = ((x - X_MIN) / RESOLUTION).astype(np.int32)
     iy = ((y - Y_MIN) / RESOLUTION).astype(np.int32)
 
@@ -85,7 +94,9 @@ def pointcloud_to_bev(points):
     max_z[~occupied] = 0
 
     # 通道1：点云密度
+    # 使用对数变换压缩点云数量的动态范围
     density = np.log1p(count) / np.log1p(32)
+    # 将密度特征限制在0到1之间
     density = np.clip(density, 0, 1)
 
     # 通道2：最大高度
@@ -104,14 +115,14 @@ def pointcloud_to_bev(points):
 
     # 通道4：平均反射强度
     mean_intensity = np.clip(mean_i, 0, 1)
-
+    # 将四张二维特征图沿通道维度拼接
     bev = np.stack([
         density,
         max_height,
         mean_height,
         mean_intensity
     ], axis=0)
-
+    # 输出形状为(4, 200, 200)
     return bev.astype(np.float32)
 
 

@@ -26,6 +26,7 @@ for split in ["mini_train", "mini_val"]:
     all_occupancy = []
 
     # 每个数据子集检查前20个样本
+    # 当前只检查每个数据子集的前20个文件，并没有检查全部数据；也没有断言所有特征都位于0～1之间
     for file in files[:20]:
 
         data = np.load(file)

@@ -1,3 +1,8 @@
+# ==============================
+# 网络性能评价
+# 生成论文中的实验数据、对比表格及补全效果图片
+# 加载训练好的模型，在验证集上进行推理。
+# ==============================
 '''
 训练完成后，不能只看训练 loss。我们要在同一批验证样本、同一套缺失掩码上，比较三个结果：
 1. 原始受损特征；
@@ -43,7 +48,7 @@ def evaluate(model_type):
         shuffle=False,
         num_workers=0
     )
-
+    # 创建指定类型的网络
     model = BEVCompletionNet(
         model_type=model_type
     ).to(DEVICE)
@@ -55,13 +60,14 @@ def evaluate(model_type):
 
     if not checkpoint.exists():
         raise FileNotFoundError(checkpoint)
-
+    # 加载训练好的最佳权重
     state = torch.load(
         checkpoint,
         map_location=DEVICE
     )
 
     model.load_state_dict(state)
+    # 切换为评价模式
     model.eval()
 
     total_abs = 0.0
@@ -70,6 +76,10 @@ def evaluate(model_type):
 
     base_abs = 0.0
     base_sq = 0.0
+
+    intact_abs = 0.0
+    intact_sq = 0.0
+    intact_count = 0.0
 
     channel_abs = np.zeros(4)
     channel_count = np.zeros(4)
@@ -81,51 +91,49 @@ def evaluate(model_type):
 
     with torch.no_grad():
 
-        for idx, (inputs, targets, masks) in enumerate(loader):
+        for idx, (inputs, targets, positive_masks, negative_masks) in enumerate(loader):
 
             inputs = inputs.to(DEVICE)
             targets = targets.to(DEVICE)
-            masks = masks.to(DEVICE)
-
+            positive_masks = positive_masks.to(DEVICE)
+            negative_masks = negative_masks.to(DEVICE)
+            # 网络预测四通道特征
             pred = model(inputs)
-
+            # 获取第6通道的空间保留掩码
             keep = inputs[:, 5:6]
+            # 获取前4通道的受损BEV特征
             damaged = inputs[:, :4]
 
             # 只在缺失区域使用网络预测
+            # 仅在人工缺失区域使用预测结果
             completed = (
                 damaged +
                 pred * (1.0 - keep)
             )
-
-            eval_mask = masks.expand_as(targets)
+            #缺失区（需要补全）
+            eval_mask = positive_masks.expand_as(targets)
+            #完好去=负样本掩码
+            intact_mask = negative_masks.expand_as(targets)
 
             error = completed - targets
-
             baseline_error = damaged - targets
 
-            total_abs += (
-                torch.abs(error) * eval_mask
-            ).sum().item()
-
-            total_sq += (
-                error.square() * eval_mask
-            ).sum().item()
-
-            base_abs += (
-                torch.abs(baseline_error) * eval_mask
-            ).sum().item()
-
-            base_sq += (
-                baseline_error.square() * eval_mask
-            ).sum().item()
+            # 缺失区指标
+            total_abs += (torch.abs(error) * eval_mask).sum().item()
+            total_sq += (error.square() * eval_mask).sum().item()
+            # 缺失区baseline
+            base_abs += (torch.abs(baseline_error) * eval_mask).sum().item()
+            base_sq += (baseline_error.square() * eval_mask).sum().item()
+            # 完好区指标
+            intact_abs += (torch.abs(error) * intact_mask).sum().item()
+            intact_sq += (error.square() * intact_mask).sum().item()
+            intact_count += intact_mask.sum().item()
 
             total_count += eval_mask.sum().item()
-
             # 每个通道单独统计
             for c in range(4):
 
-                channel_mask = masks[:, 0]
+                channel_mask = eval_mask[:, c]
 
                 channel_abs[c] += (
                     torch.abs(error[:, c]) *
@@ -149,20 +157,49 @@ def evaluate(model_type):
                     "damaged": damaged[0].cpu().numpy(),
                     "completed": completed[0].cpu().numpy(),
                     "keep": keep[0, 0].cpu().numpy(),
-                    "mask": masks[0, 0].cpu().numpy()
+                    "mask": positive_masks[0, 0].cpu().numpy()
                 }
+    print("正样本掩码占比：",positive_masks.float().mean().item())
+    print("负样本占比：",negative_masks.float().mean().item())
 
     masked_mae = total_abs / max(total_count, 1)
     masked_rmse = np.sqrt(
         total_sq / max(total_count, 1)
     )
+    mask_missing = positive_masks.expand_as(targets)  # 缺失区（待补全）
+    mask_intact = negative_masks.expand_as(targets)  # 完好区（已观测）
+    err_ours = completed - targets  # 补全后误差
+    err_base = damaged - targets  # 不补全误差
+    # 缺失区：补全 vs 不补全（同一块地，换做法）
+    total_abs += (err_ours.abs() * mask_missing).sum().item()
+    total_sq += (err_ours.square() * mask_missing).sum().item()
+    total_count += mask_missing.sum().item()
 
-    baseline_mae = base_abs / max(total_count, 1)
-    baseline_rmse = np.sqrt(
-        base_sq / max(total_count, 1)
-    )
+    base_abs += (err_base.abs() * mask_missing).sum().item()
+    base_sq += (err_base.square() * mask_missing).sum().item()
+    # 注意：base 不再累加 count，直接复用 total_count
 
+    # 完好区：只报 ours（baseline 在这里恒等，不必报）
+    intact_abs += (err_ours.abs() * mask_intact).sum().item()
+    intact_sq += (err_ours.square() * mask_intact).sum().item()
+    intact_count += mask_intact.sum().item()
+
+    #
+    # baseline_mae = base_abs / max(total_count, 1)
+    # baseline_rmse = np.sqrt(
+    #     base_sq / max(total_count, 1)
+    # )
+    intact_mae = intact_abs / max(total_count, 1)
+    intact_rmse = np.sqrt(intact_abs / max(total_count, 1))
     full_mae = full_abs / max(full_count, 1)
+    # ③ 指标
+    masked_mae = total_abs / max(total_count, 1)
+    masked_rmse = np.sqrt(total_sq / max(total_count, 1))
+    baseline_mae = base_abs / max(total_count, 1)
+    baseline_rmse = np.sqrt(base_sq / max(total_count, 1))
+    intact_mae = intact_abs / max(intact_count, 1)
+    intact_rmse = np.sqrt(intact_sq / max(intact_count, 1))
+    gain = (baseline_mae - masked_mae) / baseline_mae  # 补全相对基线提升
 
     print("\nModel:", model_type)
     print("No-completion masked MAE:", baseline_mae)
@@ -194,7 +231,7 @@ def evaluate(model_type):
             SAVE_DIR / f"{model_type}_example.npz",
             **first_result
         )
-
+        # 创建3行4列的对比图
         fig, axes = plt.subplots(
             3, 4, figsize=(16, 10)
         )
@@ -207,17 +244,17 @@ def evaluate(model_type):
         ]
 
         for c in range(4):
-
+            # 第一行：原始BEV特征
             axes[0, c].imshow(
                 first_result["target"][c],
                 origin="lower",
                 cmap="viridis"
             )
-
             axes[0, c].set_title(
                 "Ground Truth: " + titles[c]
             )
 
+            # 第二行：人工受损特征
             axes[1, c].imshow(
                 first_result["damaged"][c],
                 origin="lower",
@@ -227,7 +264,7 @@ def evaluate(model_type):
             axes[1, c].set_title(
                 "Damaged: " + titles[c]
             )
-
+            # 第三行：网络补全特征
             axes[2, c].imshow(
                 first_result["completed"][c],
                 origin="lower",

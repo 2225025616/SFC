@@ -1,3 +1,14 @@
+# ==============================
+# 激光雷达 BEV 特征提取
+# 点云栅格化与多通道统计特征编码
+# 随机种子：seed_everything——提高实验可复现性
+# 数据集构建：BEVDataset——生成受损特征和监督标签
+# 残差模块：ResidualBlock——提取局部空间特征
+# 多尺度模块：MSSEBlock——提取不同尺度空间信息
+# 补全网络：BEVCompletionNet——预测 BEV 特征
+# 损失函数：masked_l1_loss——计算特征重建误差
+# 网络训练：main——参数优化、验证及模型保存
+# ==============================
 
 import random
 import argparse
@@ -32,15 +43,16 @@ SEED = 42
 # =================================
 
 def seed_everything(seed=42):
-
+    # 固定Python随机数
     random.seed(seed)
+    # 固定NumPy随机数
     np.random.seed(seed)
-
+    # 固定PyTorch随机数
     torch.manual_seed(seed)
-
+    # 固定GPU随机数
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
+    # 提高实验的可复现性
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
@@ -85,26 +97,32 @@ class BEVDataset(Dataset):
             seed = 100000 + idx
 
         rng = np.random.default_rng(seed)
-
+        # =========
+        # 方式一：随机矩形区域缺失
+        # =========
+        # 初始化保留掩码，1表示保留，0表示删除
         keep = np.ones((H, W), dtype=np.float32)
 
-        # 随机矩形缺失
+        # 随机生成1～4个矩形缺失区域
         num_blocks = int(rng.integers(1, 5))
 
         for _ in range(num_blocks):
-
+            # 矩形的长宽为15～44个网格
             bh = int(rng.integers(15, 45))
             bw = int(rng.integers(15, 45))
-
+            # 随机确定矩形位置
             y0 = int(rng.integers(0, H - bh + 1))
             x0 = int(rng.integers(0, W - bw + 1))
 
+            # 删除矩形区域中的特征
             keep[
                 y0:y0 + bh,
                 x0:x0 + bw
             ] = 0
-
-        # 随机网格缺失
+        # =========
+        # 方式二：随机离散网格缺失。
+        # =========
+        # 随机删除约3%的全图网格
         random_mask = rng.random((H, W)) < 0.03
         keep[random_mask] = 0
 
@@ -139,11 +157,13 @@ class BEVDataset(Dataset):
 
                 loss_mask = occupancy * (1.0 - keep)
 
+        # 生成受损的四通道BEV特征
         damaged = target * keep[None]
-
+        # 生成受损后的观测占用图
         observed_occupancy = occupancy * keep
 
         # 输入通道：
+        # 拼接形成六通道网络输入
         # 4个BEV特征 + 1个观测占用图 + 1个保留掩码
         inputs = np.concatenate(
             [
@@ -181,14 +201,15 @@ class ResidualBlock(nn.Module):
         super().__init__()
 
         self.net = nn.Sequential(
-
+            # 第一次卷积：提取局部空间特征
             nn.Conv2d(
                 channels, channels, 3, padding=1
             ),
-
+            # 批归一化
             nn.BatchNorm2d(channels),
+            # 非线性激活
             nn.ReLU(inplace=True),
-
+            # 第二次卷积：进一步提取特征
             nn.Conv2d(
                 channels, channels, 3, padding=1
             ),
@@ -197,7 +218,8 @@ class ResidualBlock(nn.Module):
         )
 
     def forward(self, x):
-
+        # 将原始输入与卷积结果相加
+        # 实现残差连接
         return F.relu(x + self.net(x))
 
 
@@ -265,18 +287,20 @@ class MSSEBlock(nn.Module):
         )
 
     def forward(self, x):
-
+        # 3×3卷积分支：提取局部特征
         f3 = self.branch3(x)
+        # 5×5卷积分支：提取较大范围特征
         f5 = self.branch5(x)
+        # 空洞卷积分支：扩大感受野
         fd = self.branch_d(x)
-
+        # 三个16通道特征拼接为48通道
         fused = torch.cat(
             [f3, f5, fd],
             dim=1
         )
-
+        # 通过1×1卷积融合为32通道
         out = self.fusion(fused)
-
+        # 残差连接及激活
         return F.relu(x + out)
 
 

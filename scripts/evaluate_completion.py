@@ -77,9 +77,10 @@ def evaluate(model_type):
     base_abs = 0.0
     base_sq = 0.0
 
-    intact_abs = 0.0
-    intact_sq = 0.0
-    intact_count = 0.0
+    # 负样本误差的累计变量
+    negative_abs = 0.0
+    negative_sq = 0.0
+    negative_count = 0.0
 
     channel_abs = np.zeros(4)
     channel_count = np.zeros(4)
@@ -113,7 +114,9 @@ def evaluate(model_type):
             #缺失区（需要补全）
             eval_mask = positive_masks.expand_as(targets)
             #完好=负样本掩码
-            intact_mask = negative_masks.expand_as(targets)
+            negative_mask = (
+                    negative_masks * (1.0 - keep)
+            ).expand_as(targets)
 
             error = completed - targets
             baseline_error = damaged - targets
@@ -125,9 +128,23 @@ def evaluate(model_type):
             base_abs += (torch.abs(baseline_error) * eval_mask).sum().item()
             base_sq += (baseline_error.square() * eval_mask).sum().item()
             # 完好区指标
-            intact_abs += (torch.abs(error) * intact_mask).sum().item()
-            intact_sq += (error.square() * intact_mask).sum().item()
-            intact_count += intact_mask.sum().item()
+            # ==========================================
+            # 负样本误差统计
+            # 评价网络是否在空网格产生虚假特征
+            # ==========================================
+
+            # 累计绝对误差
+            negative_abs += (
+                    error.abs() * negative_mask
+            ).sum().item()
+
+            # 累计平方误差
+            negative_sq += (
+                    error.square() * negative_mask
+            ).sum().item()
+
+            # 累计参与评价的特征元素数量
+            negative_count += negative_mask.sum().item()
 
             total_count += eval_mask.sum().item()
             # 每个通道单独统计
@@ -179,34 +196,61 @@ def evaluate(model_type):
     base_sq += (err_base.square() * mask_missing).sum().item()
     # 注意：base 不再累加 count，直接复用 total_count
 
-    # 完好区：只报 ours（baseline 在这里恒等，不必报）
-    intact_abs += (err_ours.abs() * mask_intact).sum().item()
-    intact_sq += (err_ours.square() * mask_intact).sum().item()
-    intact_count += mask_intact.sum().item()
+
 
     #
     # baseline_mae = base_abs / max(total_count, 1)
     # baseline_rmse = np.sqrt(
     #     base_sq / max(total_count, 1)
     # )
-    intact_mae = intact_abs / max(total_count, 1)
-    intact_rmse = np.sqrt(intact_abs / max(total_count, 1))
-    full_mae = full_abs / max(full_count, 1)
-    # ③ 指标
-    masked_mae = total_abs / max(total_count, 1)
-    masked_rmse = np.sqrt(total_sq / max(total_count, 1))
-    baseline_mae = base_abs / max(total_count, 1)
-    baseline_rmse = np.sqrt(base_sq / max(total_count, 1))
-    intact_mae = intact_abs / max(intact_count, 1)
-    intact_rmse = np.sqrt(intact_sq / max(intact_count, 1))
-    gain = (baseline_mae - masked_mae) / baseline_mae  # 补全相对基线提升
 
+    # ==========================================
+    # 计算整个验证集的最终评价指标
+    # 注意：这里已经退出 for 循环
+    # ==========================================
+
+    # 未补全有效缺失区域误差
+    baseline_mae = base_abs / max(total_count, 1)
+
+    baseline_rmse = np.sqrt(
+        base_sq / max(total_count, 1)
+    )
+
+    # 补全后有效缺失区域误差
+    masked_mae = total_abs / max(total_count, 1)
+
+    masked_rmse = np.sqrt(
+        total_sq / max(total_count, 1)
+    )
+
+    gain = (baseline_mae - masked_mae) / baseline_mae  # 补全相对基线提升
+    # 负样本误差
+    if negative_count > 0:
+
+        negative_mae = negative_abs / negative_count
+
+        negative_rmse = np.sqrt(
+            negative_sq / negative_count
+        )
+
+    else:
+        # 没有负样本时，该指标无定义
+        negative_mae = float("nan")
+        negative_rmse = float("nan")
+
+    # 全局特征误差
+    full_mae = full_abs / max(full_count, 1)
     print("\nModel:", model_type)
     print("No-completion masked MAE:", baseline_mae)
     print("No-completion masked RMSE:", baseline_rmse)
     print("Completion masked MAE:", masked_mae)
     print("Completion masked RMSE:", masked_rmse)
-    print("Completed full-grid MAE:", full_mae)
+    # 输出负样本评价指标
+    print("Negative MAE:", negative_mae)
+    print("Negative RMSE:", negative_rmse)
+
+    # 输出负样本网格数量
+    print("Negative grid count:", int(negative_count / 4))
 
     print("Per-channel masked MAE:")
 
@@ -286,10 +330,20 @@ def evaluate(model_type):
 
     return {
         "model": model_type,
+
+        # 未补全误差
         "baseline_mae": baseline_mae,
         "baseline_rmse": baseline_rmse,
+
+        # 有效缺失区域补全误差
         "completion_mae": masked_mae,
         "completion_rmse": masked_rmse,
+
+        # 负样本误差
+        "negative_mae": float(negative_mae),
+        "negative_rmse": float(negative_rmse),
+
+        # 全局误差
         "full_mae": full_mae
     }
 
@@ -298,7 +352,7 @@ if __name__ == "__main__":
 
     results = []
 
-    for name in ["baseline", "msse", "mamsse"]:
+    for name in ["baseline", "msse", "mamsse", "mr_mamsse"]:
 
         results.append(evaluate(name))
 

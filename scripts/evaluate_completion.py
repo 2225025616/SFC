@@ -298,7 +298,7 @@ if __name__ == "__main__":
 
     results = []
 
-    for name in ["baseline", "msse"]:
+    for name in ["baseline", "msse", "mamsse"]:
 
         results.append(evaluate(name))
 

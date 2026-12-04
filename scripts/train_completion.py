@@ -455,7 +455,9 @@ class BEVCompletionNet(nn.Module):
     def __init__(self, model_type="baseline"):
 
         super().__init__()
-
+        # 保存当前选择的模型类型
+        self.model_type = model_type
+        # 初始特征编码：6通道转32通道
         self.stem = nn.Sequential(
 
             nn.Conv2d(6, 32, 3, padding=1),
@@ -511,13 +513,14 @@ class BEVCompletionNet(nn.Module):
         features = self.stem(x)
         # MA-MSSE需要额外的空间状态信息
         if self.model_type == "mamsse":
+
             features = self.mamsse(
                 features,
                 keep,
                 observed
             )
 
-        # 后续空间特征提取
+        # 后续空间特征提取 残差空间特征编码
         features = self.backbone(features)
 
         # 重建四通道BEV特征
@@ -552,7 +555,7 @@ def main():
 
     parser.add_argument(
         "--model",
-        choices=["baseline", "msse"],
+        choices=["baseline", "msse", "mamsse"],
         default="baseline"
     )
 

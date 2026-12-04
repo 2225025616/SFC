@@ -644,13 +644,20 @@ class BEVCompletionNet(nn.Module):
         keep = x[:, 5:6]
         # 初始特征编码
         features = self.stem(x)
-        # MA-MSSE需要额外的空间状态信息
-        if self.model_type == "mamsse":
 
+        # 缺失感知多尺度编码
+        if self.model_type in ["mamsse", "mr_mamsse"]:
             features = self.mamsse(
                 features,
                 keep,
                 observed
+            )
+
+        # 多分辨率上下文增强
+        if self.model_type == "mr_mamsse":
+            features = self.mr_context(
+                features,
+                keep
             )
 
         # 后续空间特征提取 残差空间特征编码
@@ -688,7 +695,7 @@ def main():
 
     parser.add_argument(
         "--model",
-        choices=["baseline", "msse", "mamsse"],
+        choices=["baseline", "msse", "mamsse", "mr_mamsse"],
         default="baseline"
     )
 

@@ -445,6 +445,125 @@ class MAMSSEBlock(nn.Module):
         return F.relu(x + out)
 
 
+# ==========================================
+# 改进2.0：多分辨率缺失感知多尺度结构编码器。
+# MA-MSSE＋低分辨率上下文
+# ==========================================
+
+class MRContextBlock(nn.Module):
+    """
+    多分辨率空间上下文编码模块
+
+    输入: [B, 32, 200, 200]
+    输出: [B, 32, 200, 200]
+
+    作用:
+    1. 扩大网络空间感受野
+    2. 提取大范围上下文信息
+    3. 辅助连续缺失区域的特征恢复
+    """
+
+    def __init__(self, channels=32):
+        super().__init__()
+
+        # 第一次下采样：200 -> 100
+        self.down1 = nn.Sequential(
+            nn.Conv2d(
+                channels, channels,
+                kernel_size=3,
+                stride=2,
+                padding=1
+            ),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 第二次下采样：100 -> 50
+        self.down2 = nn.Sequential(
+            nn.Conv2d(
+                channels, channels,
+                kernel_size=3,
+                stride=2,
+                padding=1
+            ),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True)
+        )
+
+        # 在低分辨率空间提取大范围特征
+        self.context = nn.Sequential(
+            ResidualBlock(channels),
+
+            nn.Conv2d(
+                channels, channels,
+                kernel_size=3,
+                dilation=3,
+                padding=3
+            ),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+
+            ResidualBlock(channels)
+        )
+
+        # 根据空间特征和缺失掩码生成融合权重
+        self.gate = nn.Sequential(
+            nn.Conv2d(
+                channels * 2 + 1,
+                channels,
+                kernel_size=1
+            ),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, 1, 1),
+            nn.Sigmoid()
+        )
+
+        # 特征融合
+        self.fusion = nn.Sequential(
+            nn.Conv2d(channels, channels, 1),
+            nn.BatchNorm2d(channels)
+        )
+
+    def forward(self, x, keep):
+
+        # 保留原始高分辨率特征
+        local = x
+
+        # 两次下采样
+        low = self.down1(x)
+        low = self.down2(low)
+
+        # 大范围空间上下文编码
+        low = self.context(low)
+
+        # 恢复到原始空间尺寸
+        context = F.interpolate(
+            low,
+            size=x.shape[-2:],
+            mode="bilinear",
+            align_corners=False
+        )
+
+        # 人工缺失区域掩码
+        missing = 1.0 - keep
+
+        # 计算空间自适应融合权重
+        gate_input = torch.cat(
+            [local, context, missing],
+            dim=1
+        )
+
+        weight = self.gate(gate_input)
+
+        # 在缺失区域引入上下文特征
+        enhanced = (
+            local
+            + missing * weight * self.fusion(context)
+        )
+
+        return F.relu(enhanced)
+
+
 
 # =================================
 # 5. BEV补全网络
@@ -489,7 +608,21 @@ class BEVCompletionNet(nn.Module):
             self.backbone = nn.Sequential(
                 ResidualBlock(32),
                 ResidualBlock(32)
-        )
+            )
+        #  模型4：MR-MA-MSSE
+        elif model_type == "mr_mamsse":
+
+            # 缺失感知多尺度空间编码
+            self.mamsse = MAMSSEBlock(32)
+
+            # 多分辨率上下文编码
+            self.mr_context = MRContextBlock(32)
+
+            # 后续残差特征提取
+            self.backbone = nn.Sequential(
+                ResidualBlock(32),
+                ResidualBlock(32)
+            )
 
         else:
             raise ValueError(

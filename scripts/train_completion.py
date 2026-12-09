@@ -576,6 +576,12 @@ class BEVCompletionNet(nn.Module):
     def __init__(self, model_type="baseline"):
 
         super().__init__()
+        # 新增OA模型设计独立的占用预测分支
+        self.occupancy_head = nn.Sequential(
+            nn.Conv2d(32, 16, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 1, 1)
+        )
         # 保存当前选择的模型类型
         self.model_type = model_type
         # 初始特征编码：6通道转32通道
@@ -666,22 +672,23 @@ class BEVCompletionNet(nn.Module):
         features = self.backbone(features)
         # 重建四通道BEV特征
         out = self.head(features)
-        # # 原有四通道特征预测
-        # raw_features = torch.sigmoid(
-        #     self.head(features)
-        # )
-        #
-        # # 占用预测
-        # occ_logits = self.occupancy_head(features)
-        # occ_prob = torch.sigmoid(occ_logits)
-        #
-        # # 占用感知特征补全
-        # pred = raw_features * occ_prob
-        # 输出限制在0~1之间。特征已归一化到[0,1]
-        # return pred, occ_logits, torch.sigmoid(out)
+        # 原有四通道特征预测
+        raw_features = torch.sigmoid(
+            self.head(features)
+        )
 
-        # 输出归一化至[0, 1]
-        return torch.sigmoid(out)
+        # # 输出归一化至[0, 1]
+        # return torch.sigmoid(out)
+
+        # 占用预测
+        occ_logits = self.occupancy_head(features)
+        occ_prob = torch.sigmoid(occ_logits)
+
+        # 占用感知特征补全
+        pred = raw_features * occ_prob
+        # 输出限制在0~1之间。特征已归一化到[0,1]
+        return pred, occ_logits, torch.sigmoid(out)
+
 
 
 # =================================

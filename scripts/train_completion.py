@@ -10,6 +10,8 @@
 # 网络训练：main——参数优化、验证及模型保存
 # ==============================
 
+import csv
+import json
 import random
 import argparse
 from pathlib import Path
@@ -633,9 +635,9 @@ class BEVCompletionNet(nn.Module):
 
             nn.Conv2d(32, 32, 3, padding=1),
             nn.ReLU(inplace=True),
-
             nn.Conv2d(32, 4, 1)
         )
+
 
     def forward(self, x):
         # 第5通道：观测占用图
@@ -662,13 +664,24 @@ class BEVCompletionNet(nn.Module):
 
         # 后续空间特征提取 残差空间特征编码
         features = self.backbone(features)
-
         # 重建四通道BEV特征
         out = self.head(features)
-
+        # # 原有四通道特征预测
+        # raw_features = torch.sigmoid(
+        #     self.head(features)
+        # )
+        #
+        # # 占用预测
+        # occ_logits = self.occupancy_head(features)
+        # occ_prob = torch.sigmoid(occ_logits)
+        #
+        # # 占用感知特征补全
+        # pred = raw_features * occ_prob
         # 输出限制在0~1之间。特征已归一化到[0,1]
-        return torch.sigmoid(out)
+        # return pred, occ_logits, torch.sigmoid(out)
 
+        # 输出归一化至[0, 1]
+        return torch.sigmoid(out)
 
 
 # =================================
@@ -689,6 +702,10 @@ def masked_l1_loss(pred, target, mask):
 # 7. 训练
 # =================================
 
+def experiment_name(model, weight):
+    return f"{model}_neg{weight:.1f}"
+
+
 def main():
 
     parser = argparse.ArgumentParser()
@@ -699,7 +716,24 @@ def main():
         default="baseline"
     )
 
+    parser.add_argument("--neg-weight", type=float, choices=[0.1, 0.3, 0.5], default=0.1)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
     args = parser.parse_args()
+
+    if args.epochs < 1:
+        parser.error("epochs must be positive")
+    run_dir = SAVE_DIR / experiment_name(args.model, args.neg_weight)
+    # 禁止覆盖已有实验；如需重跑，请先归档旧目录
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "config.json").write_text(
+        json.dumps({
+                **vars(args),
+                "seed": SEED,
+                "batch_size": BATCH_SIZE,
+                "lr": LR},
+            indent=2),
+        encoding="utf-8")
+    history = []
 
     seed_everything(SEED)
 
@@ -786,7 +820,7 @@ def main():
                 pred, targets, negative_masks
             )
             # 联合损失
-            loss = loss_pos + 0.1 * loss_neg
+            loss = loss_pos + args.neg_weight * loss_neg
 
             # loss = masked_l1_loss(
             #     pred,
@@ -822,7 +856,7 @@ def main():
                     pred,
                     targets,
                     positive_masks
-                )+0.1*masked_l1_loss(pred, targets, negative_masks)
+                )+ args.neg_weight * masked_l1_loss(pred, targets, negative_masks)
 
                 val_loss += loss.item()
 
@@ -836,14 +870,23 @@ def main():
             f"Val: {val_loss:.6f} "
             f"LR: {optimizer.param_groups[0]['lr']:.7f}"
         )
+        history.append({
+            "epoch": epoch + 1,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "lr": optimizer.param_groups[0]["lr"]
+        })
+        with (run_dir / "history.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(history[0]))
+            writer.writeheader()
+            writer.writerows(history)
 
         if val_loss < best_val:
 
             best_val = val_loss
 
             save_path = (
-                SAVE_DIR /
-                f"{args.model}_best.pth"
+                    run_dir / "best.pth"
             )
 
             torch.save(

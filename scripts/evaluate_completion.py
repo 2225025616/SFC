@@ -8,11 +8,15 @@
 1. 原始受损特征；
 2. Baseline CNN 补全；
 3. MSSE 补全。
-
+固定验证掩码，按模型与负样本权重保存指标和可视化。
 '''
 
+import argparse
+import csv
+from datetime import datetime
 from pathlib import Path
-
+import matplotlib
+matplotlib.use('Agg')
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
@@ -21,342 +25,145 @@ from torch.utils.data import DataLoader
 
 from train_completion import (
     BEVDataset,
+    ROOT,
+    VAL_DIR,
+    DEVICE,
+    experiment_name,
     BEVCompletionNet
 )
 
 
-ROOT = Path(r"E:\BEV_SFCNet")
+MODELS = ['baseline', 'msse', 'mamsse', 'mr_mamsse']
+CHANNELS = ['Density', 'Max Height', 'Mean Height', 'Intensity']
 
-VAL_DIR = ROOT / "features" / "mini_val"
 SAVE_DIR = ROOT / "results"
 
 SAVE_DIR.mkdir(exist_ok=True)
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+def save_csv(path, rows):
+    with path.open('w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
 
-def evaluate(model_type):
 
-    dataset = BEVDataset(
-        VAL_DIR,
-        training=False
-    )
-
-    loader = DataLoader(
-        dataset,
-        batch_size=1,
-        shuffle=False,
-        num_workers=0
-    )
-    # 创建指定类型的网络
-    model = BEVCompletionNet(
-        model_type=model_type
-    ).to(DEVICE)
-
-    checkpoint = (
-        ROOT / "checkpoints" /
-        f"{model_type}_best.pth"
-    )
-
-    if not checkpoint.exists():
-        raise FileNotFoundError(checkpoint)
-    # 加载训练好的最佳权重
-    state = torch.load(
-        checkpoint,
-        map_location=DEVICE
-    )
-
-    model.load_state_dict(state)
-    # 切换为评价模式
+def evaluate(model_type,  weight, checkpoint, out, indices):
+    out.mkdir(parents=True, exist_ok=False)
+    dataset = BEVDataset(VAL_DIR, training=False)
+    model = BEVCompletionNet(model_type=model_type).to(DEVICE)
+    model.load_state_dict(torch.load(checkpoint, map_location=DEVICE))
     model.eval()
+    # 每个区域累计绝对误差、平方误差、元素数量（整个验证集）
+    sums = {
+            k: np.zeros(3) for k in [
+                    'positive',
+                    'negative',
+                    'masked',
+                    'full',
+                    'no_completion_positive',
+                    'no_completion_negative',
+                    'no_completion_masked',
+                    'no_completion_full'
+                ]
+            + CHANNELS
+            }
 
-    total_abs = 0.0
-    total_sq = 0.0
-    total_count = 0.0
-
-    base_abs = 0.0
-    base_sq = 0.0
-
-    # 负样本误差的累计变量
-    negative_abs = 0.0
-    negative_sq = 0.0
-    negative_count = 0.0
-
-    channel_abs = np.zeros(4)
-    channel_count = np.zeros(4)
-
-    full_abs = 0.0
-    full_count = 0.0
-
-    first_result = None
-
+    def add(key, err, mask):
+        sums[key] += [(err.abs() * mask).sum().item(), (err.square() * mask).sum().item(), mask.sum().item()]
     with torch.no_grad():
-
-        for idx, (inputs, targets, positive_masks, negative_masks) in enumerate(loader):
-
-            inputs = inputs.to(DEVICE)
-            targets = targets.to(DEVICE)
-            positive_masks = positive_masks.to(DEVICE)
-            negative_masks = negative_masks.to(DEVICE)
-            # 网络预测四通道特征
-            pred = model(inputs)
-            # 获取第6通道的空间保留掩码
-            keep = inputs[:, 5:6]
-            # 获取前4通道的受损BEV特征
-            damaged = inputs[:, :4]
-
-            # 只在缺失区域使用网络预测
-            # 仅在人工缺失区域使用预测结果
-            completed = (
-                damaged +
-                pred * (1.0 - keep)
-            )
-            #缺失区（需要补全）
-            eval_mask = positive_masks.expand_as(targets)
-            #完好=负样本掩码
-            negative_mask = (
-                    negative_masks * (1.0 - keep)
-            ).expand_as(targets)
-
-            error = completed - targets
-            baseline_error = damaged - targets
-
-            # 缺失区指标
-            total_abs += (torch.abs(error) * eval_mask).sum().item()
-            total_sq += (error.square() * eval_mask).sum().item()
-            # 缺失区baseline
-            base_abs += (torch.abs(baseline_error) * eval_mask).sum().item()
-            base_sq += (baseline_error.square() * eval_mask).sum().item()
-            # 完好区指标
-            # ==========================================
-            # 负样本误差统计
-            # 评价网络是否在空网格产生虚假特征
-            # ==========================================
-
-            # 累计绝对误差
-            negative_abs += (
-                    error.abs() * negative_mask
-            ).sum().item()
-
-            # 累计平方误差
-            negative_sq += (
-                    error.square() * negative_mask
-            ).sum().item()
-
-            # 累计参与评价的特征元素数量
-            negative_count += negative_mask.sum().item()
-
-            total_count += eval_mask.sum().item()
-            # 每个通道单独统计
-            for c in range(4):
-
-                channel_mask = eval_mask[:, c]
-
-                channel_abs[c] += (
-                    torch.abs(error[:, c]) *
-                    channel_mask
-                ).sum().item()
-
-                channel_count[c] += (
-                    channel_mask.sum().item()
-                )
-
-            full_abs += torch.abs(
-                completed - targets
-            ).sum().item()
-
-            full_count += targets.numel()
-
-            if idx == 0:
-
-                first_result = {
-                    "target": targets[0].cpu().numpy(),
-                    "damaged": damaged[0].cpu().numpy(),
-                    "completed": completed[0].cpu().numpy(),
-                    "keep": keep[0, 0].cpu().numpy(),
-                    "mask": positive_masks[0, 0].cpu().numpy()
+        for idx, batch in enumerate(DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)):
+            x, target, pos, neg = [t.to(DEVICE) for t in batch]
+            keep = x[:, 5:6]
+            damaged = x[:, :4]
+            completed = damaged + model(x)*(1-keep)
+            err = completed-target
+            base = damaged-target
+            pos4, neg4 = pos.expand_as(target), neg.expand_as(target)
+            masks = {
+                'positive': pos4,
+                'negative': neg4,
+                'masked': pos4+neg4,
+                'full': torch.ones_like(target)
+            }
+            for key, mask in masks.items():
+                add(key, err, mask)
+                add('no_completion_'+key, base, mask)
+            for c, name in enumerate(CHANNELS):
+                add(name, err[:,c], pos4[:,c])
+            if idx in indices:
+                arrays = {
+                    k: t[0].cpu().numpy() for k, t in dict(
+                            target=target, damaged=damaged, completed=completed, keep=keep, positive=pos, negative=neg
+                        ).items()
                 }
-    print("正样本掩码占比：",positive_masks.float().mean().item())
-    print("负样本占比：",negative_masks.float().mean().item())
+                arrays['error'] = np.abs(arrays['completed']-arrays['target'])
+                np.savez_compressed(out/f'sample_{idx:04d}.npz', **arrays)
+                fig, ax = plt.subplots(5,4,figsize=(14,15))
+                for c,name in enumerate(CHANNELS):
+                    for r,key in enumerate(['target','damaged','completed','error']):
+                        ax[r,c].imshow(arrays[key][c], origin='lower', cmap='viridis', vmin=0,vmax=1)
+                        ax[r,c].set_title(f'{key}: {name}')
+                    ax[4,c].imshow(arrays['error'][c]*arrays['negative'][0],origin='lower',cmap='viridis',vmin=0,vmax=1)
+                    ax[4,c].set_title('False response: '+name)
+                fig.suptitle(f'{experiment_name(model_type,weight)} | sample {idx}')
+                fig.tight_layout(); fig.savefig(out/f'sample_{idx:04d}_comparison.png',dpi=160); plt.close(fig)
+                fig, ax = plt.subplots(1,3,figsize=(10,4))
+                for a,k,v in zip(ax,['Missing','Positive','Negative'],[1-arrays['keep'][0],arrays['positive'][0],arrays['negative'][0]]):
+                    a.imshow(v,origin='lower',vmin=0,vmax=1,cmap='gray'); a.set_title(k)
+                fig.tight_layout(); fig.savefig(out/f'sample_{idx:04d}_masks.png',dpi=160); plt.close(fig)
+    row = {'model':model_type,'neg_weight':weight,'checkpoint':str(checkpoint),'samples':len(dataset)}
+    for k,(a,b,n) in sums.items():
+        row[k+'_mae'] = float(a/n) if n else float('nan')
+        row[k+'_rmse'] = float(np.sqrt(b/n)) if n else float('nan')
+    row['positive_grid_count']=int(sums['positive'][2]/4)
+    row['negative_grid_count']=int(sums['negative'][2]/4)
+    save_csv(out/'metrics.csv',[row])
+    print(row)
+    return row
 
-    masked_mae = total_abs / max(total_count, 1)
-    masked_rmse = np.sqrt(
-        total_sq / max(total_count, 1)
-    )
-    mask_missing = positive_masks.expand_as(targets)  # 缺失区（待补全）
-    mask_intact = negative_masks.expand_as(targets)  # 完好区（已观测）
-    err_ours = completed - targets  # 补全后误差
-    err_base = damaged - targets  # 不补全误差
-    # 缺失区：补全 vs 不补全（同一块地，换做法）
-    total_abs += (err_ours.abs() * mask_missing).sum().item()
-    total_sq += (err_ours.square() * mask_missing).sum().item()
-    total_count += mask_missing.sum().item()
-
-    base_abs += (err_base.abs() * mask_missing).sum().item()
-    base_sq += (err_base.square() * mask_missing).sum().item()
-    # 注意：base 不再累加 count，直接复用 total_count
-
-
-
-    #
-    # baseline_mae = base_abs / max(total_count, 1)
-    # baseline_rmse = np.sqrt(
-    #     base_sq / max(total_count, 1)
-    # )
-
-    # ==========================================
-    # 计算整个验证集的最终评价指标
-    # 注意：这里已经退出 for 循环
-    # ==========================================
-
-    # 未补全有效缺失区域误差
-    baseline_mae = base_abs / max(total_count, 1)
-
-    baseline_rmse = np.sqrt(
-        base_sq / max(total_count, 1)
-    )
-
-    # 补全后有效缺失区域误差
-    masked_mae = total_abs / max(total_count, 1)
-
-    masked_rmse = np.sqrt(
-        total_sq / max(total_count, 1)
-    )
-
-    gain = (baseline_mae - masked_mae) / baseline_mae  # 补全相对基线提升
-    # 负样本误差
-    if negative_count > 0:
-
-        negative_mae = negative_abs / negative_count
-
-        negative_rmse = np.sqrt(
-            negative_sq / negative_count
-        )
-
-    else:
-        # 没有负样本时，该指标无定义
-        negative_mae = float("nan")
-        negative_rmse = float("nan")
-
-    # 全局特征误差
-    full_mae = full_abs / max(full_count, 1)
-    print("\nModel:", model_type)
-    print("No-completion masked MAE:", baseline_mae)
-    print("No-completion masked RMSE:", baseline_rmse)
-    print("Completion masked MAE:", masked_mae)
-    print("Completion masked RMSE:", masked_rmse)
-    # 输出负样本评价指标
-    print("Negative MAE:", negative_mae)
-    print("Negative RMSE:", negative_rmse)
-
-    # 输出负样本网格数量
-    print("Negative grid count:", int(negative_count / 4))
-
-    print("Per-channel masked MAE:")
-
-    for c, name in enumerate([
-        "Density",
-        "Max Height",
-        "Mean Height",
-        "Intensity"
-    ]):
-
-        value = (
-            channel_abs[c] /
-            max(channel_count[c], 1)
-        )
-
-        print(name, ":", value)
-
-    # 保存第一个验证样本
-    if first_result is not None:
-
-        np.savez_compressed(
-            SAVE_DIR / f"{model_type}_example.npz",
-            **first_result
-        )
-        # 创建3行4列的对比图
-        fig, axes = plt.subplots(
-            3, 4, figsize=(16, 10)
-        )
-
-        titles = [
-            "Density",
-            "Max Height",
-            "Mean Height",
-            "Intensity"
-        ]
-
-        for c in range(4):
-            # 第一行：原始BEV特征
-            axes[0, c].imshow(
-                first_result["target"][c],
-                origin="lower",
-                cmap="viridis"
-            )
-            axes[0, c].set_title(
-                "Ground Truth: " + titles[c]
-            )
-
-            # 第二行：人工受损特征
-            axes[1, c].imshow(
-                first_result["damaged"][c],
-                origin="lower",
-                cmap="viridis"
-            )
-
-            axes[1, c].set_title(
-                "Damaged: " + titles[c]
-            )
-            # 第三行：网络补全特征
-            axes[2, c].imshow(
-                first_result["completed"][c],
-                origin="lower",
-                cmap="viridis"
-            )
-
-            axes[2, c].set_title(
-                "Completed: " + titles[c]
-            )
-
-        plt.tight_layout()
-
-        plt.savefig(
-            SAVE_DIR / f"{model_type}_comparison.png",
-            dpi=200
-        )
-
-        plt.close()
-
-    return {
-        "model": model_type,
-
-        # 未补全误差
-        "baseline_mae": baseline_mae,
-        "baseline_rmse": baseline_rmse,
-
-        # 有效缺失区域补全误差
-        "completion_mae": masked_mae,
-        "completion_rmse": masked_rmse,
-
-        # 负样本误差
-        "negative_mae": float(negative_mae),
-        "negative_rmse": float(negative_rmse),
-
-        # 全局误差
-        "full_mae": full_mae
-    }
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--models',nargs='+',choices=MODELS,default=MODELS)
+    parser.add_argument('--weights',nargs='+',type=float,choices=[0.1,0.3,0.5],default=[0.1,0.3,0.5])
+    parser.add_argument('--samples',nargs='+',type=int,default=[0,5,10])
+    parser.add_argument('--legacy-01',action='store_true',help='仅在确认旧权重为原结构且训练系数0.1时使用')
+    args=parser.parse_args()
+    n=len(BEVDataset(VAL_DIR,training=False))
+    indices=sorted(set(args.samples))
+    if any(i<0 or i>=n for i in indices): parser.error(f'sample indices must be 0..{n-1}')
+    root=ROOT/'results'/'weight_ablation'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    root.mkdir(parents=True)
+    rows=[]
+    for m in args.models:
+        for w in args.weights:
+            tag=experiment_name(m,w)
+            ck=ROOT/'checkpoints'/tag/'best.pth'
+            if not ck.exists() and w==0.1 and args.legacy_01: ck=ROOT/'checkpoints'/f'{m}_best.pth'
+            if not ck.exists(): print('SKIP missing:',ck); continue
+            rows.append(evaluate(m,w,ck,root/tag,indices))
+            save_csv(root/'summary.csv',rows)
+    if not rows: raise RuntimeError('No checkpoints found')
+    # 同一验证样本：原图、受损图、所有实验补全图
+    for idx in indices:
+        fig,ax=plt.subplots(len(rows)+2,4,figsize=(14,2.7*(len(rows)+2)),squeeze=False)
+        first=np.load(root/experiment_name(rows[0]['model'],rows[0]['neg_weight'])/f'sample_{idx:04d}.npz')
+        for r in range(len(rows)+2):
+            if r<2: data=first[['target','damaged'][r]]; label=['Ground truth','Damaged'][r]
+            else:
+                label=experiment_name(rows[r-2]['model'],rows[r-2]['neg_weight'])
+                with np.load(root/label/f'sample_{idx:04d}.npz') as f: data=f['completed']
+            for c in range(4):
+                ax[r,c].imshow(data[c],origin='lower',cmap='viridis',vmin=0,vmax=1); ax[r,c].set_title(label+' | '+CHANNELS[c],fontsize=9); ax[r,c].axis('off')
+        first.close(); fig.tight_layout(); fig.savefig(root/f'all_models_sample_{idx:04d}.png',dpi=150); plt.close(fig)
+    for metric in ['positive_mae','positive_rmse','negative_mae','negative_rmse','masked_mae','masked_rmse','full_mae']:
+        fig,ax=plt.subplots(figsize=(7,4))
+        for m in args.models:
+            group=sorted([r for r in rows if r['model']==m],key=lambda r:r['neg_weight'])
+            if group: ax.plot([r['neg_weight'] for r in group],[r[metric] for r in group],marker='o',label=m)
+        ax.set(xlabel='Negative loss weight',ylabel=metric,xticks=args.weights); ax.legend(); ax.grid(alpha=.25); fig.tight_layout(); fig.savefig(root/f'{metric}.png',dpi=180); plt.close(fig)
+    print('Results:',root)
 
 
-if __name__ == "__main__":
-
-    results = []
-
-    for name in ["baseline", "msse", "mamsse", "mr_mamsse"]:
-
-        results.append(evaluate(name))
-
-    print("\n========== FINAL COMPARISON ==========")
-
-    for result in results:
-        print(result)
+if __name__ == "__main__": main()

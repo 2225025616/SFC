@@ -1,7 +1,9 @@
 # =======================
 # Author: sun_s
 # Date: 2026/12/10 上午10:48
-# Desprite: 
+# Desprite: 评价模型
+# 增加0.91～0.99高置信度区间的细化搜索
+# 包括原始模型、无门控、不补全、Power Gate、Sigmoid Gate和Hard Gate.
 # =======================
 """统一评价 E0–E4，复用 SA-OA 指标和门控代码，增加高阈值搜索。"""
 import argparse
